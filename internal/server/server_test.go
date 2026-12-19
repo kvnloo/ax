@@ -1405,6 +1405,63 @@ func TestServer_CreateTask_FailureLeavesNothing(t *testing.T) {
 	assertNothingLeft()
 }
 
+// A create that fails must not delete an actor that was already on Substrate
+// when the request arrived. The request did not create it, so the actor and
+// its snapshots are not the request's to remove.
+func TestServer_CreateTask_FailureKeepsPreexistingActor(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(sub *substratetest.Server, st *failSaveTaskStore)
+		want  codes.Code
+	}{
+		{
+			name: "provisioning fails",
+			setup: func(sub *substratetest.Server, _ *failSaveTaskStore) {
+				sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.FailedPrecondition, "cannot suspend")})
+			},
+			want: codes.Internal,
+		},
+		{
+			name:  "store fails",
+			setup: func(_ *substratetest.Server, st *failSaveTaskStore) { st.failSave = true },
+			want:  codes.Internal,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &failSaveTaskStore{Store: memory.NewStore()}
+			sub := substratetest.NewServer(t)
+			srv := server.NewServer(st, newTestTaskManager(sub))
+			ctx := context.Background()
+			sub.SetActor(&ateapipb.Actor{
+				Metadata: &ateapipb.ResourceMetadata{Atespace: "default", Name: "task-preexisting", Uid: "uid-not-ours"},
+				Status:   &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED},
+			})
+			tc.setup(sub, st)
+
+			_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+				Task: &v1alpha1.Task{
+					Metadata: &v1alpha1.ObjectMeta{Name: "task-preexisting"},
+					Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+				},
+			})
+			if status.Code(err) != tc.want {
+				t.Fatalf("CreateTask: got %v, want code %v", err, tc.want)
+			}
+			if _, err := st.GetTask(ctx, "default", "task-preexisting"); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("stored task after a failed create: got %v, want ErrNotFound", err)
+			}
+			actor, ok := sub.Actor("default", "task-preexisting")
+			if !ok {
+				t.Fatalf("failed create deleted an actor it did not create (DeleteActor calls: %d)", sub.DeleteActorCalls())
+			}
+			if got := actor.GetMetadata().GetUid(); got != "uid-not-ours" {
+				t.Errorf("actor uid after a failed create = %q, want it unchanged", got)
+			}
+		})
+	}
+}
+
 // hookLocker runs beforeRLock, if set, before it takes a shared lock, and
 // fails the lock with the error that returns.
 type hookLocker struct {

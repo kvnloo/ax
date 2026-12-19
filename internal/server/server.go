@@ -244,10 +244,18 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 		task.Status.ResolvedArgv = slices.Clone(task.Spec.Commands)
 	}
 
+	// An actor that is already on Substrate was not created by this request,
+	// and may belong to someone else, so a failed create must not delete it.
+	// Only a NotFound answer proves the request would be the one to create it.
+	_, err = s.substrate.GetActor(ctx, atespace, taskName)
+	actorExisted := status.Code(err) != codes.NotFound
+
 	// New tasks start suspended.
 	if err := s.taskManager.Create(ctx, task, workspace, gateway); err != nil {
 		slog.Error("provisioning task on substrate failed", "atespace", atespace, "task", taskName, "error", err)
-		s.deleteFailedCreate(ctx, task)
+		if !actorExisted {
+			s.deleteFailedCreate(ctx, task)
+		}
 		return nil, substrateError(err, "provisioning task on substrate")
 	}
 	// The task is stored, and so created, only now that its actor exists.
@@ -259,7 +267,9 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 		task.Spec.SessionId = task.Metadata.Uid
 	}
 	if err := s.saveNewTask(ctx, task, workspace, gateway); err != nil {
-		s.deleteFailedCreate(ctx, task)
+		if !actorExisted {
+			s.deleteFailedCreate(ctx, task)
+		}
 		return nil, err
 	}
 
